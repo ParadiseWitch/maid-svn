@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,8 +27,8 @@ func releaseAsset() string {
 	return name
 }
 
-func releaseResponse(ctx context.Context, url string) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func releaseResponse(ctx context.Context, method, url string) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -46,21 +45,17 @@ func releaseResponse(ctx context.Context, url string) (*http.Response, error) {
 }
 
 func latestTag(ctx context.Context) (string, error) {
-	response, err := releaseResponse(ctx, "https://api.github.com/repos/"+projectRepository+"/releases/latest")
+	response, err := releaseResponse(ctx, http.MethodHead, "https://github.com/"+projectRepository+"/releases/latest")
 	if err != nil {
 		return "", err
 	}
 	defer response.Body.Close()
-	var data struct {
-		Tag string `json:"tag_name"`
+	location := response.Request.URL
+	tag, ok := strings.CutPrefix(location.Path, "/"+projectRepository+"/releases/tag/")
+	if location.Host != "github.com" || !ok || !releaseTag.MatchString(tag) {
+		return "", fmt.Errorf("GitHub 未返回有效的发布版本")
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&data); err != nil {
-		return "", err
-	}
-	if !releaseTag.MatchString(data.Tag) {
-		return "", fmt.Errorf("发布版本号无效：%s", data.Tag)
-	}
-	return data.Tag, nil
+	return tag, nil
 }
 
 func checksumFor(manifest, asset string) (string, error) {
@@ -117,7 +112,7 @@ func updateCommand(ctx context.Context, check bool) error {
 	dir := filepath.Dir(executable)
 	asset := releaseAsset()
 	base := fmt.Sprintf("https://github.com/%s/releases/download/%s/", projectRepository, tag)
-	manifest, err := releaseResponse(ctx, base+"checksums.txt")
+	manifest, err := releaseResponse(ctx, http.MethodGet, base+"checksums.txt")
 	if err != nil {
 		return err
 	}
@@ -130,7 +125,7 @@ func updateCommand(ctx context.Context, check bool) error {
 	if err != nil {
 		return err
 	}
-	response, err := releaseResponse(ctx, base+asset)
+	response, err := releaseResponse(ctx, http.MethodGet, base+asset)
 	if err != nil {
 		return err
 	}
