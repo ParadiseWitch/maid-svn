@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>maid-svn</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">⌘</span>
+      <div><strong>maid-svn</strong><small id="workspace" title="工作区">正在扫描工作区</small></div>
+    </div>
+    <nav class="tabs" aria-label="视图">
+      <button type="button" class="active" data-mode="history" aria-pressed="true">提交记录</button>
+      <button type="button" data-mode="local" aria-pressed="false">本地修改 <span id="local-count" class="counter" hidden></span></button>
+    </nav>
+    <button type="button" id="refresh" class="top-action">刷新</button>
+  </header>
+
+  <main id="layout">
+    <aside class="sources panel" aria-label="SVN 来源">
+      <div class="panel-header"><h2>SVN 来源</h2><button type="button" id="add-source" class="icon-button" aria-label="添加 SVN 来源" title="添加 SVN 来源">＋</button></div>
+      <label class="master"><input type="checkbox" id="all-sources"> <span>全部来源</span><span id="source-count" class="quiet"></span></label>
+      <div id="source-list" class="scroll" aria-label="来源列表"></div>
+      <div class="sidebar-footer"><span class="status-dot"></span> 本地查看器</div>
+    </aside>
+
+    <section id="timeline" class="panel timeline" aria-label="提交列表">
+      <div class="panel-header timeline-header"><h1>提交记录</h1><span id="history-count" class="quiet"></span></div>
+      <div class="search-wrap"><label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索提交记录" placeholder="搜索版本、作者或提交说明"></label></div>
+      <div id="history-issues" class="issues" aria-live="polite" hidden></div>
+      <div id="commits" class="scroll commit-list" aria-label="按时间排列的提交"></div>
+      <div class="panel-footer">
+        <span id="selection-hint" class="quiet" aria-live="polite">Ctrl 多选 · Shift 连选</span>
+        <button id="more" type="button" class="plain" hidden>加载更早记录</button>
+      </div>
+    </section>
+
+    <section id="files" class="panel files" aria-label="变更文件">
+      <div class="panel-header files-header">
+        <div><h2 id="files-title">变更文件</h2><p id="files-subtitle" class="quiet"></p></div>
+        <div class="view-switch" role="group" aria-label="文件显示方式">
+          <button type="button" data-file-view="tree" aria-pressed="true" aria-controls="file-tree">树形</button>
+          <button type="button" data-file-view="list" aria-pressed="false" aria-controls="file-tree">列表</button>
+        </div>
+      </div>
+      <div id="file-tools" class="file-tools" hidden>
+        <label id="local-tools" hidden><input type="checkbox" id="show-unversioned"> 显示未版本化 <span id="unversioned-count"></span></label>
+        <button type="button" id="expand-files" class="plain" hidden>展开全部</button>
+      </div>
+      <div id="local-issues" class="issues" aria-live="polite" hidden></div>
+      <div id="file-tree" class="scroll tree" aria-label="按目录排列的文件"></div>
+    </section>
+
+    <section id="diff-panel" class="panel diff" aria-label="文件差异">
+      <div class="panel-header diff-header">
+        <div class="diff-name"><h2 id="diff-title">文件差异</h2><p id="diff-path" class="quiet"></p></div>
+        <div id="diff-nav" class="diff-nav" hidden><button type="button" id="previous" class="icon-button" title="上一处变化" aria-label="上一处变化">↑</button><button type="button" id="next" class="icon-button" title="下一处变化" aria-label="下一处变化">↓</button></div>
+      </div>
+      <div id="diff-content" class="scroll diff-content" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <dialog id="source-dialog">
+    <form id="source-form">
+      <div class="dialog-header"><h2>添加 SVN 来源</h2><button id="close-source" type="button" class="icon-button" aria-label="关闭">×</button></div>
+      <label for="location">工作副本目录或仓库 URL</label>
+      <textarea id="location" rows="3" placeholder="每行一个目录或 URL" autocomplete="off" required></textarea>
+      <p id="source-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="cancel-source" type="button" class="plain">取消</button><button id="save-source" type="submit" class="primary">添加来源</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

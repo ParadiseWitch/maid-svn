@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test with SVN
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y subversion
+          go test ./...
+      - name: Build and checksum release assets
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -eu
+          mkdir dist
+          for os in windows darwin linux; do
+            for arch in amd64 arm64; do
+              name="maid-svn-$os-$arch"
+              if [ "$os" = windows ]; then name="$name.exe"; fi
+              GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o "dist/$name" .
+            done
+          done
+          (cd dist && sha256sum maid-svn-* > checksums.txt)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "maid-svn $GITHUB_REF_NAME" --verify-tag --generate-notes

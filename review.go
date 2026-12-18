@@ -1,0 +1,391 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/atotto/clipboard"
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+const (
+	reviewListModal = "Review 评论"
+	reviewEditModal = "编辑 Review 评论"
+)
+
+type reviewTarget struct {
+	Key, Source, SourceName, Root, Scope, UUID, LocalRoot string
+	Path, Status, Kind, Base                              string
+	Local                                                 bool
+	Ranges                                                [][3]int
+}
+
+type reviewComment struct {
+	ID, Text, Side, Context, Compare string
+	Target                           reviewTarget
+	Line                             int
+	Created, Updated, Archived       time.Time
+}
+
+func targetForReview(file fileEntry, local bool) reviewTarget {
+	item := reviewTarget{Key: file.key, Source: file.source.id, SourceName: file.source.name,
+		Root: file.source.root, Scope: file.source.scope, UUID: file.source.uuid, LocalRoot: file.source.local,
+		Path: file.path, Status: file.status, Kind: file.kind, Base: file.base, Local: local}
+	for _, versions := range file.ranges {
+		item.Ranges = append(item.Ranges, [3]int{versions.base, versions.first, versions.end})
+	}
+	return item
+}
+
+func (target reviewTarget) file() fileEntry {
+	item := fileChange{source: source{id: target.Source, name: target.SourceName,
+		root: target.Root, scope: target.Scope, uuid: target.UUID, local: target.LocalRoot},
+		changedPath: changedPath{path: target.Path, status: target.Status, kind: target.Kind, base: target.Base}}
+	for _, versions := range target.Ranges {
+		item.ranges = append(item.ranges, revisionRange{versions[0], versions[1], versions[2]})
+	}
+	return fileEntry{target.Key, item}
+}
+
+func readReviews(path string) (map[string][]reviewComment, error) {
+	projects := map[string][]reviewComment{}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return projects, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &projects); err != nil {
+		return nil, err
+	}
+	if projects == nil {
+		return map[string][]reviewComment{}, nil
+	}
+	return projects, nil
+}
+
+func writeReviews(path string, projects map[string][]reviewComment) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(projects, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".reviews-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(data)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func (v *viewer) reviewPath() string {
+	return filepath.Join(filepath.Dir(v.settings), "reviews.json")
+}
+
+func (v *viewer) changeReviews(change func([]reviewComment) []reviewComment) error {
+	path := v.reviewPath()
+	projects, err := readReviews(path)
+	if err != nil {
+		return err
+	}
+	next := change(projects[v.workspace])
+	projects[v.workspace] = next
+	if err := writeReviews(path, projects); err != nil {
+		return err
+	}
+	v.reviews = next
+	return nil
+}
+
+func newReviewID() (string, error) {
+	var id [12]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(id[:]), nil
+}
+
+func reviewLine(comment reviewComment) string {
+	return fmt.Sprintf("%s:%d · %s", comment.Target.Path, comment.Line, comment.Side)
+}
+
+func rawReviewLine(view diffView, row shownRow) (diffLine, string) {
+	if row.pair.left.number == 0 && row.pair.right.number == 0 {
+		return diffLine{}, ""
+	}
+	right := row.pair.right.number != 0
+	offset := row.origin
+	for _, hunk := range view.hunks {
+		if offset > 0 && offset <= len(hunk.rows) {
+			pair := hunk.rows[offset-1]
+			if right {
+				return pair.right, "修改后"
+			}
+			return pair.left, "修改前"
+		}
+		offset -= len(hunk.rows) + 1
+	}
+	if right {
+		return row.pair.right, "修改后"
+	}
+	return row.pair.left, "修改前"
+}
+
+func (v *viewer) makeReview() tea.Cmd {
+	file, ok := v.currentDiffFile()
+	if !ok || v.diffCursor >= len(v.diffRows) {
+		v.openModal(reviewListModal, "请先打开文件差异并选中一行代码。")
+		return nil
+	}
+	line, side := rawReviewLine(v.shownDiff, v.diffRows[v.diffCursor])
+	if line.number == 0 {
+		v.openModal(reviewListModal, "请将差异光标移动到要评论的代码行。")
+		return nil
+	}
+	compare := strings.TrimSpace(v.shownDiff.title + " · " + v.shownDiff.before + " → " + v.shownDiff.after)
+	return v.editReview(reviewComment{Target: targetForReview(file, v.diffLocal), Line: line.number,
+		Side: side, Context: line.text, Compare: compare}, false)
+}
+
+func (v *viewer) editReview(comment reviewComment, fromList bool) tea.Cmd {
+	v.reviewDraft, v.reviewFromList, v.reviewNotice = comment, fromList, ""
+	v.openModal(reviewEditModal, "")
+	v.reviewInput.SetValue(comment.Text)
+	v.reviewInput.CursorEnd()
+	return v.reviewInput.Focus()
+}
+
+func (v *viewer) endReviewEdit() {
+	v.reviewInput.Blur()
+	if v.reviewFromList {
+		v.modal = reviewListModal
+	} else {
+		v.modal = ""
+	}
+}
+
+func (v *viewer) saveReview() {
+	text := strings.TrimSpace(v.reviewInput.Value())
+	if text == "" {
+		v.reviewNotice = "请输入评论内容。"
+		return
+	}
+	comment := v.reviewDraft
+	now := time.Now().UTC()
+	fresh := comment.ID == ""
+	if fresh {
+		id, err := newReviewID()
+		if err != nil {
+			v.reviewNotice = err.Error()
+			return
+		}
+		comment.ID, comment.Created = id, now
+	}
+	comment.Text, comment.Updated = text, now
+	err := v.changeReviews(func(items []reviewComment) []reviewComment {
+		if fresh {
+			return append(items, comment)
+		}
+		if index := slices.IndexFunc(items, func(item reviewComment) bool { return item.ID == comment.ID }); index >= 0 {
+			items[index].Text, items[index].Updated = text, now
+		}
+		return items
+	})
+	if err != nil {
+		v.reviewNotice = "保存失败：" + err.Error()
+		return
+	}
+	v.reviewNotice = "评论已保存。"
+	v.endReviewEdit()
+}
+
+func (v *viewer) reviewItems() []reviewComment {
+	var result []reviewComment
+	for _, item := range v.reviews {
+		if item.Archived.IsZero() != v.reviewArchived {
+			result = append(result, item)
+		}
+	}
+	slices.Reverse(result)
+	return result
+}
+
+func (v *viewer) openReviewList() {
+	v.openModal(reviewListModal, "")
+	v.reviewCursor, v.reviewArchived, v.reviewNotice = 0, false, ""
+}
+
+func (v *viewer) reviewKey(key string) tea.Cmd {
+	items := v.reviewItems()
+	switch key {
+	case "esc", "q", "M":
+		v.modal = ""
+	case "tab":
+		v.reviewArchived, v.reviewCursor = !v.reviewArchived, 0
+	case "up", "k", "down", "j", "pgup", "pgdown":
+		step := 1
+		switch key {
+		case "up", "k":
+			step = -1
+		case "pgup":
+			step = -v.modalPageSize()
+		case "pgdown":
+			step = v.modalPageSize()
+		}
+		v.reviewCursor = position(v.reviewCursor+step, len(items))
+	case "a":
+		err := v.archiveReviews(clipboard.WriteAll)
+		if err != nil {
+			v.reviewNotice = err.Error()
+		} else {
+			v.reviewArchived, v.reviewCursor = true, 0
+			v.reviewNotice = "已归档并复制到剪贴板。"
+		}
+	case "e", "d", "enter", "y":
+		if len(items) == 0 {
+			break
+		}
+		item := items[position(v.reviewCursor, len(items))]
+		switch key {
+		case "e":
+			return v.editReview(item, true)
+		case "d":
+			if err := v.changeReviews(func(items []reviewComment) []reviewComment {
+				return slices.DeleteFunc(items, func(comment reviewComment) bool { return comment.ID == item.ID })
+			}); err != nil {
+				v.reviewNotice = err.Error()
+			} else {
+				v.reviewCursor = position(v.reviewCursor, len(items)-1)
+				v.reviewNotice = "评论已删除。"
+			}
+		case "enter":
+			return v.jumpReview(item)
+		case "y":
+			if err := clipboard.WriteAll(reviewMarkdown([]reviewComment{item})); err != nil {
+				v.reviewNotice = "复制失败：" + err.Error()
+			} else {
+				v.reviewNotice = "已复制当前评论。"
+			}
+		}
+	}
+	return nil
+}
+
+func (v *viewer) archiveReviews(copyText func(string) error) error {
+	path := v.reviewPath()
+	projects, err := readReviews(path)
+	if err != nil {
+		return err
+	}
+	items := projects[v.workspace]
+	var pending []reviewComment
+	now := time.Now().UTC()
+	for index, item := range items {
+		if item.Archived.IsZero() {
+			pending = append(pending, item)
+			items[index].Archived = now
+		}
+	}
+	if len(pending) == 0 {
+		return fmt.Errorf("没有待归档的评论")
+	}
+	if err := copyText(reviewMarkdown(pending)); err != nil {
+		return fmt.Errorf("复制失败：%w", err)
+	}
+	if err := writeReviews(path, projects); err != nil {
+		return fmt.Errorf("评论已复制，归档保存失败：%w", err)
+	}
+	v.reviews = items
+	return nil
+}
+
+func reviewMarkdown(items []reviewComment) string {
+	var text strings.Builder
+	text.WriteString("# SVN Review\n\n")
+	for _, item := range items {
+		fmt.Fprintf(&text, "## %s\n\n- 来源：%s\n- 差异：%s\n",
+			reviewLine(item), item.Target.SourceName, item.Compare)
+		if len(item.Target.Ranges) > 0 {
+			var versions []string
+			for _, group := range item.Target.Ranges {
+				versions = append(versions, fmt.Sprintf("r%d–r%d", group[1], group[2]))
+			}
+			fmt.Fprintf(&text, "- 所选版本：%s\n", strings.Join(versions, "、"))
+		}
+		if item.Context != "" {
+			fmt.Fprintf(&text, "\n> %s\n", item.Context)
+		}
+		fmt.Fprintf(&text, "\n%s\n\n", item.Text)
+	}
+	return text.String()
+}
+
+func (v *viewer) jumpReview(item reviewComment) tea.Cmd {
+	v.modal = ""
+	v.setLocal(item.Target.Local)
+	v.setPanelFolded(diffPane, false)
+	file := item.Target.file()
+	cmd := v.beginDiff(file, item.Target.Local, "review:"+item.ID)
+	v.reviewFile, v.reviewJump = &file, &item
+	if cmd == nil && !v.diffBusy {
+		v.restoreReviewLine()
+	}
+	return cmd
+}
+
+func (v *viewer) restoreReviewLine() {
+	if v.reviewJump == nil {
+		return
+	}
+	item := *v.reviewJump
+	v.reviewJump = nil
+	sameNumber := -1
+	for index, row := range v.diffRows {
+		line := row.pair.right
+		if item.Side == "修改前" {
+			line = row.pair.left
+		}
+		if line.number == item.Line && sameNumber < 0 {
+			sameNumber = index
+		}
+		if line.number == item.Line && line.text == item.Context {
+			v.jumpDiff(index)
+			return
+		}
+	}
+	if item.Context != "" {
+		for index, row := range v.diffRows {
+			line, side := rawReviewLine(v.shownDiff, row)
+			if side == item.Side && line.text == item.Context {
+				v.jumpDiff(index)
+				return
+			}
+		}
+	}
+	if sameNumber >= 0 {
+		v.jumpDiff(sameNumber)
+	} else if item.Target.Local {
+		v.diffFallbackLine = item.Line
+		v.shownDiff.notes = append(v.shownDiff.notes, "当前差异里没有原评论行。可按 e 打开对应文件和行。")
+		v.reflowDiff()
+	}
+}
