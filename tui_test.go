@@ -147,7 +147,7 @@ func TestPrimaryShortcutsAndFloatingHelp(t *testing.T) {
 	before := view.View()
 	key('?')
 	help := view.View()
-	if view.modal != "操作帮助" || !strings.Contains(help, "╭") || !strings.Contains(help, "SVN Workbench") || !strings.Contains(help, "z 最大化") {
+	if view.modal != "操作帮助" || !strings.Contains(help, "╭") || !strings.Contains(help, "maid-svn") || !strings.Contains(help, "z 最大化") {
 		t.Fatal("help was not shown as a floating window over the workspace")
 	}
 	for _, row := range strings.Split(help, "\n") {
