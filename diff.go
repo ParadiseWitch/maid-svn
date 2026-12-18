@@ -43,8 +43,8 @@ type diffPair struct {
 	kind        byte
 }
 type diffHunk struct {
-	title string
-	rows  []diffPair
+	title, section string
+	rows           []diffPair
 }
 type diffView struct {
 	title, before, after string
@@ -336,6 +336,7 @@ func (s svnClient) historyDiff(ctx context.Context, file fileChange) (diffView, 
 			return diffView{}, err
 		}
 		for _, hunk := range part.hunks {
+			hunk.section = labels[i]
 			hunk.title = labels[i] + " · " + hunk.title
 			original = append(original, hunk)
 		}

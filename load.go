@@ -281,6 +281,7 @@ func (v *viewer) clearDiff() {
 	v.diffFallbackLine = 0
 	v.shownDiff, v.diffRows, v.diffBusy = diffView{}, nil, false
 	v.diffCursor, v.diffScroll, v.diffColumn = 0, 0, 0
+	v.diffAnchor, v.diffSide, v.diffDragging = -1, "", false
 	delete(v.issues, "差异")
 }
 

@@ -19,6 +19,8 @@ import (
 const (
 	reviewListModal = "Review 评论"
 	reviewEditModal = "编辑 Review 评论"
+	reviewBefore    = "修改前"
+	reviewAfter     = "修改后"
 )
 
 type reviewTarget struct {
@@ -32,6 +34,8 @@ type reviewComment struct {
 	ID, Text, Side, Context, Compare string
 	Target                           reviewTarget
 	Line                             int
+	EndLine                          int    `json:",omitempty"`
+	Section                          string `json:",omitempty"`
 	Created, Updated, Archived       time.Time
 }
 
@@ -125,45 +129,111 @@ func newReviewID() (string, error) {
 }
 
 func reviewLine(comment reviewComment) string {
-	return fmt.Sprintf("%s:%d · %s", comment.Target.Path, comment.Line, comment.Side)
+	rows := fmt.Sprint(comment.Line)
+	if comment.EndLine > comment.Line {
+		rows = fmt.Sprintf("%d–%d", comment.Line, comment.EndLine)
+	}
+	line := fmt.Sprintf("%s:%s · %s", comment.Target.Path, rows, comment.Side)
+	if comment.Section != "" {
+		line += " · " + comment.Section
+	}
+	return line
 }
 
-func rawReviewLine(view diffView, row shownRow) (diffLine, string) {
-	if row.pair.left.number == 0 && row.pair.right.number == 0 {
-		return diffLine{}, ""
+func lineOnSide(pair diffPair, side string) diffLine {
+	if side == reviewBefore {
+		return pair.left
 	}
-	right := row.pair.right.number != 0
-	offset := row.origin
-	for _, hunk := range view.hunks {
-		if offset > 0 && offset <= len(hunk.rows) {
-			pair := hunk.rows[offset-1]
-			if right {
-				return pair.right, "修改后"
-			}
-			return pair.left, "修改前"
+	return pair.right
+}
+
+func reviewSide(pair diffPair, preferred string) string {
+	if preferred == reviewBefore && pair.left.number != 0 {
+		return reviewBefore
+	}
+	if pair.right.number != 0 {
+		return reviewAfter
+	}
+	if pair.left.number != 0 {
+		return reviewBefore
+	}
+	return ""
+}
+
+func (v *viewer) reviewSelection() (reviewComment, error) {
+	start, end := v.diffCursor, v.diffCursor
+	var comment reviewComment
+	if v.diffAnchor >= 0 {
+		start, end = min(start, v.diffAnchor), max(end, v.diffAnchor)
+		comment.Side = v.diffSide
+	}
+	var lines []string
+	last := 0
+	for _, row := range v.diffRows[start : end+1] {
+		if comment.Side == "" {
+			comment.Side = reviewSide(row.raw, v.diffSide)
 		}
-		offset -= len(hunk.rows) + 1
+		line := lineOnSide(row.raw, comment.Side)
+		if line.number == 0 {
+			continue
+		}
+		if comment.Line == 0 {
+			comment.Line, comment.Section = line.number, row.section
+		} else if row.section != comment.Section {
+			return reviewComment{}, errors.New("请选择同一版本差异中的代码行。")
+		}
+		if line.number != last {
+			last = line.number
+			lines = append(lines, line.text)
+		}
 	}
-	if right {
-		return row.pair.right, "修改后"
+	if comment.Line == 0 {
+		return reviewComment{}, errors.New("请将差异光标移动到要评论的代码行。")
 	}
-	return row.pair.left, "修改前"
+	if last > comment.Line {
+		comment.EndLine = last
+	}
+	comment.Context = strings.Join(lines, "\n")
+	return comment, nil
+}
+
+func (v *viewer) diffBookmarks(file fileEntry) []reviewComment {
+	target := targetForReview(file, v.diffLocal)
+	var items []reviewComment
+	for _, item := range v.reviews {
+		if item.Target.Key == target.Key && item.Target.Local == target.Local && slices.Equal(item.Target.Ranges, target.Ranges) {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func bookmarked(items []reviewComment, side, section string, line diffLine) bool {
+	for _, item := range items {
+		if item.Side != side || line.number < item.Line || line.number > max(item.Line, item.EndLine) {
+			continue
+		}
+		if item.Section == section || item.Section == "" && item.Line == line.number && item.Context == line.text {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *viewer) makeReview() tea.Cmd {
 	file, ok := v.currentDiffFile()
 	if !ok || v.diffCursor >= len(v.diffRows) {
-		v.openModal(reviewListModal, "请先打开文件差异并选中一行代码。")
+		v.openModal(reviewListModal, "请先打开文件差异并选中代码。")
 		return nil
 	}
-	line, side := rawReviewLine(v.shownDiff, v.diffRows[v.diffCursor])
-	if line.number == 0 {
-		v.openModal(reviewListModal, "请将差异光标移动到要评论的代码行。")
+	comment, err := v.reviewSelection()
+	if err != nil {
+		v.openModal(reviewListModal, err.Error())
 		return nil
 	}
-	compare := strings.TrimSpace(v.shownDiff.title + " · " + v.shownDiff.before + " → " + v.shownDiff.after)
-	return v.editReview(reviewComment{Target: targetForReview(file, v.diffLocal), Line: line.number,
-		Side: side, Context: line.text, Compare: compare}, false)
+	comment.Target = targetForReview(file, v.diffLocal)
+	comment.Compare = strings.TrimSpace(v.shownDiff.title + " · " + v.shownDiff.before + " → " + v.shownDiff.after)
+	return v.editReview(comment, false)
 }
 
 func (v *viewer) editReview(comment reviewComment, fromList bool) tea.Cmd {
@@ -215,6 +285,9 @@ func (v *viewer) saveReview() {
 		return
 	}
 	v.reviewNotice = "评论已保存。"
+	if fresh {
+		v.diffAnchor = -1
+	}
 	v.endReviewEdit()
 }
 
@@ -332,7 +405,10 @@ func reviewMarkdown(items []reviewComment) string {
 			fmt.Fprintf(&text, "- 所选版本：%s\n", strings.Join(versions, "、"))
 		}
 		if item.Context != "" {
-			fmt.Fprintf(&text, "\n> %s\n", item.Context)
+			for _, line := range strings.Split(item.Context, "\n") {
+				fmt.Fprintf(&text, "\n> %s", line)
+			}
+			text.WriteByte('\n')
 		}
 		fmt.Fprintf(&text, "\n%s\n\n", item.Text)
 	}
@@ -358,31 +434,35 @@ func (v *viewer) restoreReviewLine() {
 	}
 	item := *v.reviewJump
 	v.reviewJump = nil
+	anchorText, _, _ := strings.Cut(item.Context, "\n")
 	sameNumber := -1
 	for index, row := range v.diffRows {
-		line := row.pair.right
-		if item.Side == "修改前" {
-			line = row.pair.left
+		if item.Section != "" && row.section != item.Section {
+			continue
 		}
+		line := lineOnSide(row.raw, item.Side)
 		if line.number == item.Line && sameNumber < 0 {
 			sameNumber = index
 		}
-		if line.number == item.Line && line.text == item.Context {
-			v.jumpDiff(index)
+		if line.number == item.Line && line.text == anchorText {
+			v.selectDiffRow(index, false, item.Side)
 			return
 		}
 	}
-	if item.Context != "" {
+	if anchorText != "" {
 		for index, row := range v.diffRows {
-			line, side := rawReviewLine(v.shownDiff, row)
-			if side == item.Side && line.text == item.Context {
-				v.jumpDiff(index)
+			if item.Section != "" && row.section != item.Section {
+				continue
+			}
+			line := lineOnSide(row.raw, item.Side)
+			if line.number != 0 && line.text == anchorText {
+				v.selectDiffRow(index, false, item.Side)
 				return
 			}
 		}
 	}
 	if sameNumber >= 0 {
-		v.jumpDiff(sameNumber)
+		v.selectDiffRow(sameNumber, false, item.Side)
 	} else if item.Target.Local {
 		v.diffFallbackLine = item.Line
 		v.shownDiff.notes = append(v.shownDiff.notes, "当前差异里没有原评论行。可按 e 打开对应文件和行。")

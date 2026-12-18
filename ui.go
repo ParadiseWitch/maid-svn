@@ -64,7 +64,9 @@ type viewer struct {
 	anchor, shownFile, shownSignature                  string
 	shownDiff                                          diffView
 	diffRows                                           []shownRow
-	diffCursor, diffScroll, diffColumn                 int
+	diffCursor, diffScroll, diffColumn, diffAnchor     int
+	diffSide                                           string
+	diffDragging                                       bool
 	search, fileSearch                                 textinput.Model
 	filterFocus, focus                                 string
 	locationInput                                      textarea.Model
@@ -86,7 +88,7 @@ func newViewer(ctx context.Context, workspace, settings string, svn svnClient) *
 		issues: map[string]map[string]string{}, commits: map[string]commit{}, cursors: map[string]int{},
 		chosen: map[string]bool{}, locals: map[string][]changedPath{}, files: map[string]fileEntry{},
 		width: 100, height: 26, focus: historyPane, listView: saved.List, scanning: true,
-		diffInline: saved.DiffInline, diffWrap: saved.DiffWrap,
+		diffInline: saved.DiffInline, diffWrap: saved.DiffWrap, diffAnchor: -1,
 	}
 	for _, id := range saved.Disabled {
 		v.disabled[id] = true
@@ -417,9 +419,15 @@ func (v *viewer) paneKey(key string) tea.Cmd {
 		case "pgdown":
 			v.moveDiff(v.rowCapacity(diffPane))
 		case "home":
-			v.jumpDiff(0)
+			v.selectDiffRow(0, false, "")
 		case "end":
-			v.jumpDiff(len(v.diffRows) - 1)
+			v.selectDiffRow(len(v.diffRows)-1, false, "")
+		case "shift+up":
+			v.selectDiffRow(v.diffCursor-1, true, "")
+		case "shift+down":
+			v.selectDiffRow(v.diffCursor+1, true, "")
+		case "esc":
+			v.diffAnchor = -1
 		case "n", "]":
 			v.jumpHunk(1)
 		case "p", "[":
@@ -652,7 +660,8 @@ func (v *viewer) help() {
 		"文件树   h / j / k / l 对应左 / 下 / 上 / 右\n"+
 		"空格 多选提交或切换来源   Shift+↑ / ↓ 连选   Ctrl+L 加载更早提交\n"+
 		"差异   ← / → 横向   PgUp / PgDn 翻页   n / p 下一处 / 上一处")
-	v.modalText += "\nReview   m 评论当前行   M 管理评论"
+	v.modalText += "\nReview   Shift+↑ / ↓ 连选差异行   Esc 取消选区\n" +
+		"鼠标拖选或 Shift+点击   m 写评论   M 管理评论"
 }
 
 func (v *viewer) showIssues() {

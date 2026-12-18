@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestWebWorkbench(t *testing.T) {
@@ -128,11 +130,100 @@ func TestPersistentReviewAndArchive(t *testing.T) {
 	if restarted.focus != diffPane || editorLine(restarted.diffRows, restarted.diffCursor) != 2 {
 		t.Fatal("review did not reopen the anchored line")
 	}
+	if !strings.Contains(restarted.View(), reviewFlag) {
+		t.Fatal("a saved single-line review must remain bookmarked after archiving")
+	}
 	restarted.reviewArchived = true
 	restarted.reviewKey("d")
 	after := newViewer(ctx, root, settings, svn)
 	if len(after.reviews) != 0 {
 		t.Fatal("review was not deleted from disk")
+	}
+}
+
+func TestDiffReviewRangeAndGutter(t *testing.T) {
+	root := t.TempDir()
+	settings := filepath.Join(root, "settings.json")
+	file := fileEntry{key: "test:code.txt", fileChange: fileChange{changedPath: changedPath{path: "code.txt"}}}
+	long := strings.Repeat("long line ", 10)
+	fixture := diffView{hunks: []diffHunk{{title: "@@ -1 +6 @@", rows: []diffPair{
+		{left: diffLine{1, "old first"}, right: diffLine{6, long}, kind: '~'},
+		{left: diffLine{2, "old second"}, right: diffLine{7, "new second"}, kind: '~'},
+		{left: diffLine{3, "same third"}, right: diffLine{8, "same third"}, kind: '='},
+	}}}}
+	open := func() *viewer {
+		view := newViewer(context.Background(), root, settings, svnClient{})
+		view.files[file.key], view.shownFile = file, file.key
+		view.focus, view.zoomPane = diffPane, diffPane
+		view.Update(tea.WindowSizeMsg{Width: 76, Height: 22})
+		view.Update(diffMsg{version: view.diffVersion, view: fixture})
+		return view
+	}
+	view := open()
+	key := func(r rune) { view.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}) }
+	press := func(key tea.KeyType) { view.Update(tea.KeyMsg{Type: key}) }
+	press(tea.KeyDown)
+	press(tea.KeyShiftDown)
+	key('w')
+	key('T')
+	key('m')
+	if view.modal != reviewEditModal || view.reviewDraft.Line != 6 || view.reviewDraft.EndLine != 7 ||
+		view.reviewDraft.Context != long+"\nnew second" {
+		t.Fatalf("keyboard range lost code after wrapping or switching diff views: %+v", view.reviewDraft)
+	}
+	view.reviewInput.SetValue("核对两行")
+	press(tea.KeyCtrlS)
+	if view.modal != "" || view.diffAnchor != -1 {
+		t.Fatal("saving did not close the editor and clear the selection")
+	}
+	view = open()
+	if len(view.reviews) != 1 || view.reviews[0].EndLine != 7 {
+		t.Fatalf("range did not persist: %+v", view.reviews)
+	}
+	if got := strings.Count(view.View(), reviewFlag); got != 2 {
+		t.Fatalf("inline gutter should mark two code lines, got %d", got)
+	}
+	if output := reviewMarkdown(view.reviews); !strings.Contains(output, "code.txt:6–7") || !strings.Contains(output, "> new second") {
+		t.Fatalf("export lost the range or the code: %s", output)
+	}
+	view.reviewJump = &view.reviews[0]
+	view.restoreReviewLine()
+	if view.diffRows[view.diffCursor].raw.right.number != 6 {
+		t.Fatal("a range review must jump to its first line")
+	}
+	key('T')
+	split := view.View()
+	if got := strings.Count(split, reviewFlag); got != 2 {
+		t.Fatalf("split gutter should mark two code lines, got %d", got)
+	}
+	for _, row := range strings.Split(split, "\n") {
+		left, _, _ := strings.Cut(row, "│")
+		if strings.Contains(left, reviewFlag) {
+			t.Fatal("the right-hand review was marked in the left gutter")
+		}
+	}
+	key('w')
+	area := view.layout()[0]
+	mouse := func(row int, action tea.MouseAction, shift bool) {
+		view.Update(tea.MouseMsg{X: area.x + 1, Y: area.y + 3 + row, Button: tea.MouseButtonLeft, Action: action, Shift: shift})
+	}
+	mouse(1, tea.MouseActionPress, false)
+	mouse(3, tea.MouseActionMotion, false)
+	mouse(3, tea.MouseActionRelease, false)
+	key('m')
+	if view.reviewDraft.Line != 1 || view.reviewDraft.EndLine != 3 || view.reviewDraft.Side != reviewBefore {
+		t.Fatalf("left-side mouse range was anchored to the wrong lines: %+v", view.reviewDraft)
+	}
+	press(tea.KeyEsc)
+	press(tea.KeyEsc)
+	if view.diffAnchor >= 0 {
+		t.Fatal("Esc did not clear the range")
+	}
+	mouse(3, tea.MouseActionPress, false)
+	mouse(2, tea.MouseActionPress, true)
+	key('m')
+	if view.reviewDraft.Line != 2 || view.reviewDraft.EndLine != 3 || view.reviewDraft.Side != reviewBefore {
+		t.Fatalf("reverse Shift-click selection lost its range: %+v", view.reviewDraft)
 	}
 }
 

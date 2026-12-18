@@ -16,6 +16,8 @@ var (
 	titleStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#BEE4CF")).Background(lipgloss.Color("#294538")).Bold(true)
 	activeTitle = titleStyle.Background(lipgloss.Color("#416C55")).Foreground(lipgloss.Color("#F0FAF3"))
 	cursorStyle = lipgloss.NewStyle().Background(lipgloss.Color("#2F4D40")).Foreground(lipgloss.Color("#F0FAF3"))
+	selectStyle = lipgloss.NewStyle().Background(lipgloss.Color("#394B69"))
+	reviewStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#F3CB7C"))
 	mutedStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#A0B7AA"))
 	insertStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#91DA9C"))
 	deleteStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#F2A3A0"))
@@ -394,15 +396,16 @@ func (v *viewer) visibleFileCount() int {
 }
 
 type shownRow struct {
-	label     string
-	pair      diffPair
-	hunk      bool
-	origin    int
-	continued bool
+	label, section string
+	pair, raw      diffPair
+	hunk           bool
+	origin         int
+	continued      bool
 }
 
-const splitCodePrefix = 6
-const inlineCodePrefix = 8
+const splitCodePrefix = 7
+const inlineCodePrefix = splitCodePrefix + 2
+const reviewFlag = "⚑"
 
 func splitDiffWidths(width int) (int, int) {
 	left := (width - 1) / 2
@@ -417,9 +420,12 @@ func buildDiffRows(view diffView, width int, inline, wrap bool) []shownRow {
 	if inline {
 		leftWidth, rightWidth = width-inlineCodePrefix, width-inlineCodePrefix
 	}
-	appendPair := func(pair diffPair) {
+	appendPair := func(pair diffPair, section string) {
 		left := wrapDiffLine(pair.left, leftWidth, wrap)
 		right := wrapDiffLine(pair.right, rightWidth, wrap)
+		if inline && pair.right.number != 0 {
+			left = nil
+		}
 		for i := 0; i < max(len(left), len(right)); i++ {
 			part := diffPair{kind: pair.kind}
 			if i < len(left) {
@@ -428,7 +434,7 @@ func buildDiffRows(view diffView, width int, inline, wrap bool) []shownRow {
 			if i < len(right) {
 				part.right = right[i]
 			}
-			rows = append(rows, shownRow{pair: part, origin: origin, continued: i > 0})
+			rows = append(rows, shownRow{pair: part, raw: pair, section: section, origin: origin, continued: i > 0})
 		}
 	}
 	for _, hunk := range view.hunks {
@@ -437,12 +443,10 @@ func buildDiffRows(view diffView, width int, inline, wrap bool) []shownRow {
 		for _, pair := range hunk.rows {
 			switch {
 			case inline && pair.kind == '~':
-				appendPair(diffPair{left: pair.left, kind: '-'})
-				appendPair(diffPair{right: pair.right, kind: '+'})
-			case inline && pair.right.number != 0:
-				appendPair(diffPair{right: pair.right, kind: pair.kind})
+				appendPair(diffPair{left: pair.left, kind: '-'}, hunk.section)
+				appendPair(diffPair{right: pair.right, kind: '+'}, hunk.section)
 			default:
-				appendPair(pair)
+				appendPair(pair, hunk.section)
 			}
 			origin++
 		}
@@ -491,24 +495,31 @@ func (v *viewer) reflowDiff() {
 	}
 	old := v.diffRows
 	v.diffRows = buildDiffRows(v.shownDiff, width, v.diffInline, v.diffWrap)
-	v.diffScroll = reflowIndex(old, v.diffRows, v.diffScroll)
-	v.jumpDiff(reflowIndex(old, v.diffRows, v.diffCursor))
+	v.diffScroll = reflowIndex(old, v.diffRows, v.diffScroll, "")
+	if v.diffAnchor >= 0 {
+		v.diffAnchor = reflowIndex(old, v.diffRows, v.diffAnchor, v.diffSide)
+	}
+	v.jumpDiff(reflowIndex(old, v.diffRows, v.diffCursor, v.diffSide))
 }
 
-func reflowIndex(previous, current []shownRow, index int) int {
+func reflowIndex(previous, current []shownRow, index int, side string) int {
 	if index < 0 || index >= len(previous) {
 		return 0
 	}
 	origin := previous[index].origin
+	matchSide := side != "" && lineOnSide(previous[index].raw, side).number != 0
+	matches := func(row shownRow) bool {
+		return row.origin == origin && (!matchSide || lineOnSide(row.raw, side).number != 0)
+	}
 	part := 0
-	for i := index - 1; i >= 0 && previous[i].origin == origin; i-- {
+	for i := index - 1; i >= 0 && matches(previous[i]); i-- {
 		part++
 	}
-	start := slices.IndexFunc(current, func(row shownRow) bool { return row.origin == origin })
+	start := slices.IndexFunc(current, matches)
 	if start < 0 {
-		return 0
+		return max(0, slices.IndexFunc(current, func(row shownRow) bool { return row.origin == origin }))
 	}
-	for part > 0 && start+1 < len(current) && current[start+1].origin == origin {
+	for part > 0 && start+1 < len(current) && matches(current[start+1]) {
 		start++
 		part--
 	}
@@ -516,7 +527,26 @@ func reflowIndex(previous, current []shownRow, index int) int {
 }
 
 func (v *viewer) moveDiff(delta int) {
-	v.jumpDiff(v.diffCursor + delta)
+	v.selectDiffRow(v.diffCursor+delta, false, "")
+}
+
+func (v *viewer) selectDiffRow(row int, extend bool, side string) {
+	if len(v.diffRows) == 0 {
+		return
+	}
+	if !extend {
+		v.diffAnchor, v.diffSide = -1, side
+	} else if v.diffAnchor < 0 {
+		v.diffAnchor = v.diffCursor
+		if v.diffSide == "" {
+			v.diffSide = side
+		}
+		v.diffSide = reviewSide(v.diffRows[v.diffAnchor].raw, v.diffSide)
+		if v.diffSide == "" {
+			v.diffSide = reviewSide(v.diffRows[position(row, len(v.diffRows))].raw, side)
+		}
+	}
+	v.jumpDiff(row)
 }
 
 func (v *viewer) jumpDiff(row int) {
@@ -534,7 +564,7 @@ func (v *viewer) jumpHunk(step int) {
 	for i := v.diffCursor + step; i >= 0 && i < len(v.diffRows); i += step {
 		if v.diffRows[i].hunk {
 			v.diffScroll = i
-			v.jumpDiff(i)
+			v.selectDiffRow(i, false, "")
 			return
 		}
 	}
@@ -544,8 +574,10 @@ const diffNavButtonWidth = 10
 const diffOptionButtonWidth = 9
 
 func (v *viewer) diffNavigation() string {
-	status := " m 评论  M 管理"
-	if len(v.diffRows) != 0 {
+	status := " Shift+↑↓ 选行 · m 评论 · M 管理"
+	if v.diffAnchor >= 0 {
+		status = " m 评论选区 · Esc 取消"
+	} else if len(v.diffRows) != 0 {
 		status = fmt.Sprintf(" %d/%d 行 ·", v.diffCursor+1, len(v.diffRows)) + status
 	}
 	mode, wrap := " T 内联", " w 换行"
@@ -561,7 +593,9 @@ func (v *viewer) diffNavigation() string {
 
 func (v *viewer) drawDiff(put func(int, string), width, capacity int) {
 	heading := " 选择文件以查看差异"
+	var bookmarks []reviewComment
 	if file, ok := v.currentDiffFile(); ok {
+		bookmarks = v.diffBookmarks(file)
 		heading = " " + plain(file.path) + " · " + plain(v.shownDiff.title)
 		if v.diffBusy {
 			heading = " " + plain(file.path) + " · 正在读取差异…"
@@ -579,6 +613,9 @@ func (v *viewer) drawDiff(put func(int, string), width, capacity int) {
 	start := v.diffScroll
 	for i := start; i < min(len(v.diffRows), start+capacity); i++ {
 		row := v.diffRows[i]
+		selected := v.diffAnchor >= 0 && i >= min(v.diffAnchor, v.diffCursor) && i <= max(v.diffAnchor, v.diffCursor)
+		beforeFlag := bookmarked(bookmarks, reviewBefore, row.section, row.raw.left)
+		afterFlag := bookmarked(bookmarks, reviewAfter, row.section, row.raw.right)
 		var text string
 		if row.label != "" {
 			text = mutedStyle.Render(" " + plain(row.label))
@@ -590,7 +627,10 @@ func (v *viewer) drawDiff(put func(int, string), width, capacity int) {
 			case '-':
 				line, mark, style = row.pair.left, "-", deleteStyle
 			}
-			text = v.diffCell(line, width, row.continued, fit(mark, 2), style)
+			text = v.diffCell(line, width, row.continued, beforeFlag || afterFlag, fit(mark, 2), style)
+			if selected && lineOnSide(row.raw, v.diffSide).number != 0 {
+				text = selectStyle.Render(text)
+			}
 		} else {
 			leftStyle, rightStyle := lipgloss.NewStyle(), lipgloss.NewStyle()
 			if row.pair.kind == '-' || row.pair.kind == '~' {
@@ -599,8 +639,14 @@ func (v *viewer) drawDiff(put func(int, string), width, capacity int) {
 			if row.pair.kind == '+' || row.pair.kind == '~' {
 				rightStyle = insertStyle
 			}
-			text = v.diffCell(row.pair.left, leftWidth, row.continued, "", leftStyle) +
-				divider + v.diffCell(row.pair.right, rightWidth, row.continued, "", rightStyle)
+			left := v.diffCell(row.pair.left, leftWidth, row.continued, beforeFlag, "", leftStyle)
+			right := v.diffCell(row.pair.right, rightWidth, row.continued, afterFlag, "", rightStyle)
+			if selected && v.diffSide == reviewBefore && row.pair.left.number != 0 {
+				left = selectStyle.Render(left)
+			} else if selected && v.diffSide == reviewAfter && row.pair.right.number != 0 {
+				right = selectStyle.Render(right)
+			}
+			text = left + divider + right
 		}
 		if i == v.diffCursor && v.focus == diffPane {
 			text = cursorStyle.Render(fit(text, width))
@@ -609,7 +655,7 @@ func (v *viewer) drawDiff(put func(int, string), width, capacity int) {
 	}
 }
 
-func (v *viewer) diffCell(line diffLine, width int, continued bool, mark string, style lipgloss.Style) string {
+func (v *viewer) diffCell(line diffLine, width int, continued, bookmarked bool, mark string, style lipgloss.Style) string {
 	codeWidth := width - splitCodePrefix - lipgloss.Width(mark)
 	if line.number == 0 || codeWidth <= 0 {
 		return fit("", width)
@@ -618,11 +664,13 @@ func (v *viewer) diffCell(line diffLine, width int, continued bool, mark string,
 	if !v.diffWrap {
 		text = ansi.Cut(text, v.diffColumn, v.diffColumn+codeWidth)
 	}
-	prefix := fmt.Sprintf("%5d ", line.number)
+	prefix, flag := fmt.Sprintf("%5d ", line.number), " "
 	if continued {
-		prefix, mark = strings.Repeat(" ", splitCodePrefix), fit("", lipgloss.Width(mark))
+		prefix, mark = strings.Repeat(" ", splitCodePrefix-1), fit("", lipgloss.Width(mark))
+	} else if bookmarked {
+		flag = reviewStyle.Render(reviewFlag)
 	}
-	return mutedStyle.Render(prefix) + style.Render(mark+fit(text, codeWidth))
+	return flag + mutedStyle.Render(prefix) + style.Render(mark+fit(text, codeWidth))
 }
 
 func (v *viewer) modalWidth() int    { return min(72, v.width-4) }
@@ -715,6 +763,9 @@ func (v *viewer) reviewListLines() []string {
 }
 
 func (v *viewer) mouse(msg tea.MouseMsg) tea.Cmd {
+	if msg.Action == tea.MouseActionRelease || msg.Action == tea.MouseActionPress {
+		v.diffDragging = false
+	}
 	if v.modal != "" {
 		if msg.Button == tea.MouseButtonWheelUp {
 			v.moveModal(-2)
@@ -768,6 +819,13 @@ func (v *viewer) mouse(msg tea.MouseMsg) tea.Cmd {
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 			return v.clickPanel(area, msg)
 		}
+		if area.pane == diffPane && v.diffDragging && msg.Action == tea.MouseActionMotion && msg.Button == tea.MouseButtonLeft {
+			row := msg.Y - area.y
+			if row >= 3 && row < area.height-1 {
+				v.selectDiffRow(v.diffScroll+row-3, true, "")
+			}
+			return nil
+		}
 	}
 	return nil
 }
@@ -820,7 +878,16 @@ func (v *viewer) clickPanel(area panelArea, msg tea.MouseMsg) tea.Cmd {
 		case row >= 3 && row < area.height-1:
 			index := v.diffScroll + row - 3
 			if index < len(v.diffRows) {
-				v.jumpDiff(index)
+				side := ""
+				if !v.diffInline {
+					leftWidth, _ := splitDiffWidths(area.width)
+					side = reviewAfter
+					if column < leftWidth {
+						side = reviewBefore
+					}
+				}
+				v.selectDiffRow(index, msg.Shift, side)
+				v.diffDragging = true
 			}
 		}
 		return nil
